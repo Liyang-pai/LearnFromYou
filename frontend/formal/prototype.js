@@ -7,6 +7,12 @@ export function template(id){const t=document.createElement('template');t.innerH
 export function act(node,name,id){if(!node)return;node.dataset.action=name;if(id)node.dataset.id=id;node.removeAttribute('onclick');node.classList.remove('disabled');node.type='button';}
 export function named(root,label){return [...root.querySelectorAll('button')].find(el=>el.textContent.trim()===label);}
 export function setText(root,selector,value){const el=root.querySelector(selector);if(el)el.textContent=value??'';}
+const reviewLabel='转写审核';
+function setReviewCopy(toggle){
+  const row=toggle.closest('.setting-row');
+  setText(row,'strong',reviewLabel);
+  setText(row,'p','开启后，系统会智能纠正语音识别错误');
+}
 export function link(node,path){if(!node)return;const a=document.createElement('a');a.className=node.className;a.innerHTML=node.innerHTML;a.href=path;node.replaceWith(a);return a;}
 export function shell(root,path){
   const top=root.querySelector('.topbar'),sidebar=root.querySelector('.sidebar'),brand=top?.querySelector('.brand');
@@ -97,12 +103,10 @@ export function create(state){
   const confirm=named(root,'确认设定，创建试讲');act(confirm,'create');if(confirm){confirm.disabled=!!busy || !s.student_profile.trim();confirm.classList.toggle('primary',!confirm.disabled);}
   const toggle=root.querySelector('.profile-card .toggle');
   if(toggle){
-    const row=toggle.closest('.setting-row'),label='转写审核';
-    setText(row,'strong',label);
-    setText(row,'p','开启后，系统会智能纠正语音识别错误');
+    setReviewCopy(toggle);
     const input=document.createElement('button'),on=state.createReview??state.settings.asr_review;
     input.type='button';input.className='toggle prototype-toggle'+(on?' on':'');input.dataset.action='toggle-create-review';
-    input.setAttribute('role','switch');input.setAttribute('aria-checked',String(on));input.setAttribute('aria-label',label);
+    input.setAttribute('role','switch');input.setAttribute('aria-checked',String(on));input.setAttribute('aria-label',reviewLabel);
     input.innerHTML='<i></i>';toggle.replaceWith(input);
   }
   const change=[...panel.querySelectorAll('.subtle-link')].find(el=>el.textContent.includes('更换模型'));
@@ -191,7 +195,9 @@ function settingsTabs(root,asr=false){
   for(const [i,node] of [...tabs].entries()){const a=link(node,i?'/settings/asr':'/settings');a.classList.toggle('active',asr?i===1:i===0);}
 }
 function settingToggle(node,value,field){
-  if(!node)return;const button=document.createElement('button');button.type='button';button.className='toggle prototype-toggle'+(value?' on':'');button.innerHTML='<i></i>';button.setAttribute('role','switch');button.setAttribute('aria-checked',String(!!value));button.dataset.action='toggle-setting';button.dataset.field=field;button.setAttribute('aria-label',node.closest('.setting-row')?.querySelector('strong')?.textContent || field);node.replaceWith(button);
+  if(!node)return;
+  if(field==='asr_review')setReviewCopy(node);
+  const button=document.createElement('button');button.type='button';button.className='toggle prototype-toggle'+(value?' on':'');button.innerHTML='<i></i>';button.setAttribute('role','switch');button.setAttribute('aria-checked',String(!!value));button.dataset.action='toggle-setting';button.dataset.field=field;button.setAttribute('aria-label',node.closest('.setting-row')?.querySelector('strong')?.textContent || field);node.replaceWith(button);
 }
 export function settings(state){
   const root=shell(template('22'),'/settings'),draft=state.settingsDraft || state.settings;
