@@ -95,7 +95,16 @@ export function create(state){
     const footer=document.createElement('div');footer.className='setup-actions';while(generate.nextElementSibling)footer.append(generate.nextElementSibling);footer.prepend(generate);panel.append(footer);
   }
   const confirm=named(root,'确认设定，创建试讲');act(confirm,'create');if(confirm){confirm.disabled=!!busy || !s.student_profile.trim();confirm.classList.toggle('primary',!confirm.disabled);}
-  const toggle=root.querySelector('.profile-card .toggle');if(toggle){const input=document.createElement('button'),on=state.createReview??state.settings.asr_review;input.type='button';input.className='toggle prototype-toggle'+(on?' on':'');input.dataset.action='toggle-create-review';input.setAttribute('role','switch');input.setAttribute('aria-checked',String(on));input.setAttribute('aria-label','语音转文字审核');input.innerHTML='<i></i>';toggle.replaceWith(input);}
+  const toggle=root.querySelector('.profile-card .toggle');
+  if(toggle){
+    const row=toggle.closest('.setting-row'),label='转写审核';
+    setText(row,'strong',label);
+    setText(row,'p','开启后，系统会智能纠正语音识别错误');
+    const input=document.createElement('button'),on=state.createReview??state.settings.asr_review;
+    input.type='button';input.className='toggle prototype-toggle'+(on?' on':'');input.dataset.action='toggle-create-review';
+    input.setAttribute('role','switch');input.setAttribute('aria-checked',String(on));input.setAttribute('aria-label',label);
+    input.innerHTML='<i></i>';toggle.replaceWith(input);
+  }
   const change=[...panel.querySelectorAll('.subtle-link')].find(el=>el.textContent.includes('更换模型'));
   if(change){
     change.dataset.action='open-asr';change.tabIndex=0;
