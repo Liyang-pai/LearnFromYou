@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from backend import config
 from backend.history import HistoryService, classroom_path
-from backend.teaching_report import ReportService
+from backend.teaching_report import ReportService, read_classroom
 from tests.test_teaching_report import save_classroom, SID, FakeModel
 
 
@@ -57,12 +57,12 @@ def test_history_complete_pagination_and_raw_review(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('finished,count,reason', [(False, 1, '未正常结束'), (True, 0, '没有教师')])
+@pytest.mark.parametrize('finished,count,reason', [(False, 1, '课堂未正常结束，暂不能生成报告。'), (True, 0, '')])
 def test_history_report_eligibility(tmp_path, monkeypatch, finished, count, reason):
     monkeypatch.setattr(config, 'ROOT', tmp_path); seed(tmp_path, finished=finished, count=count)
     async def run():
         result = await indexed(HistoryService())
-        assert reason in result['report_unavailable']
+        assert reason == result['report_unavailable']
     asyncio.run(run())
 
 
@@ -106,13 +106,29 @@ def test_history_duplicate_indexing_job(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_history_routes_download_and_same_origin(tmp_path, monkeypatch):
+@pytest.mark.parametrize('stamp', ['2026-11-19_111601', '2026-11-19_11-16-01'])
+def test_history_routes_download_and_same_origin(tmp_path, monkeypatch, stamp):
     import backend.app as module
     monkeypatch.setattr(config, 'ROOT', tmp_path); path = seed(tmp_path)
+    dated_sid = '987654fedcba'
+    new_log = seed(tmp_path, dated_sid, count=1)
+    dated = new_log.rename(new_log.with_name(f'{stamp}_{dated_sid}.jsonl'))
     monkeypatch.setattr(module, 'histories', HistoryService())
     with TestClient(module.app) as client:
         response = client.get('/api/history'); assert response.status_code == 200
         assert client.get(f'/api/history/{SID}/log').content == path.read_bytes()
+        download = client.get(f'/api/history/{dated_sid}/log')
+        assert download.content == dated.read_bytes()
+        assert download.headers['content-disposition'] == f'attachment; filename="{dated.name}"'
+        for _ in range(100):
+            result = client.get('/api/history').json()
+            if not result['indexing']:
+                break
+            time.sleep(.01)
+        assert {item['session_id'] for item in result['items']} == {SID, dated_sid}
+        assert client.get(f'/api/history/{dated_sid}').json()['topic'] == '惯性的概念'
+        assert client.get(f'/api/history/{dated_sid}/dialogue').json()['total'] == 2
+        assert read_classroom(tmp_path, dated_sid)['facts']['teacher_segments'] == 1
         assert client.get('/api/history/invalid/log').status_code == 400
         assert client.get('/api/history/ffffffffffff').status_code == 404
         assert client.get('/api/history?offset=-1').status_code == 422
@@ -120,10 +136,16 @@ def test_history_routes_download_and_same_origin(tmp_path, monkeypatch):
         assert client.get(f'/api/history/{SID}/log', headers={'origin': 'https://evil.test'}).status_code == 403
 
 
-def test_history_rejects_external_symlink(tmp_path, monkeypatch):
+@pytest.mark.parametrize('prefix', ['', '2026-11-19_111601_', '2026-11-19_11-16-01_'])
+def test_history_rejects_external_symlink(tmp_path, monkeypatch, prefix):
     monkeypatch.setattr(config, 'ROOT', tmp_path); seed(tmp_path)
     outside = tmp_path / 'outside.jsonl'; outside.write_text('{}', encoding='utf-8')
-    (tmp_path / 'logs' / 'ffffffffffff.jsonl').symlink_to(outside)
+    try:
+        (tmp_path / 'logs' / f'{prefix}ffffffffffff.jsonl').symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) != 1314:
+            raise
+        pytest.skip('Windows 当前账户没有创建符号链接的权限')
     with pytest.raises(ValueError): classroom_path('ffffffffffff')
 
 
@@ -137,7 +159,7 @@ def test_report_material_memo_and_source_prompt_invalidation(tmp_path, monkeypat
     service.get(SID); service.get(SID); assert len(scans) == 1
     with path.open('a', encoding='utf-8') as stream: stream.write('\n')
     service.get(SID); assert len(scans) == 2
-    monkeypatch.setattr(module, 'TEACHING_REPORT', module.TEACHING_REPORT + '更新')
+    monkeypatch.setattr(module, 'REFLECTION_REPORT', module.REFLECTION_REPORT + '更新')
     service.get(SID); assert len(scans) == 3
 
 
@@ -156,9 +178,15 @@ def event(kind, data, second=0):
     return {'type': kind, 'data': data, 'time': f'2026-10-18T01:00:{second:02d}+00:00', 'elapsed': second}
 
 
-def student_request(segments, second=10, *, multimodal=False, phase='student', attempt=1):
-    payload = json.dumps({'new_teacher_segments': segments, 'current_state': {'note': '状态不是新讲授'},
-                          'teacher_sources': [{'id': 'old', 'text': '旧上下文不应出现'}]}, ensure_ascii=False)
+def student_request(segments, second=10, *, multimodal=False, phase='student', attempt=1, by_id=False):
+    fields = {'current_state': {'note': '状态不是新讲授'},
+              'teacher_sources': [{'id': 'old', 'text': '旧上下文不应出现'}]}
+    if by_id:
+        fields['new_teacher_segment_ids'] = [s['id'] for s in segments]
+        fields['teacher_sources'] += list(reversed(segments))
+    else:
+        fields['new_teacher_segments'] = segments
+    payload = json.dumps(fields, ensure_ascii=False)
     content = [{'type': 'text', 'text': payload}, {'type': 'image_url', 'image_url': {'url': '[图片二进制已省略]'}}] if multimodal else payload
     return event('llm_request', {'phase': phase, 'attempt': attempt, 'body': {'messages': [
         {'role': 'system', 'content': '系统提示词不应出现'},
@@ -183,14 +211,15 @@ async def all_dialogue(service):
 
 
 @pytest.mark.parametrize('multimodal', [False, True])
-def test_actual_batches_use_submitted_text_and_request_order(tmp_path, monkeypatch, multimodal):
+@pytest.mark.parametrize('by_id', [False, True])
+def test_actual_batches_use_submitted_text_and_request_order(tmp_path, monkeypatch, multimodal, by_id):
     monkeypatch.setattr(config, 'ROOT', tmp_path)
     first = [{'id': 't1', 'text': '第一段实际提交的校正文本。'}, {'id': 't2', 'text': '第二段实际提交的文本。'}]
     write_events(tmp_path, [event('transcript', {'id': 't1', 'text': '第一段原始转写'}, 1),
         event('transcript', {'id': 't2', 'text': '第二段原始转写'}, 2),
         event('segment', {'sources': ['t1'], 'text': '队列片段不等于请求批次'}, 3),
         event('segment', {'sources': ['t2'], 'text': '另一个队列片段'}, 4),
-        student_request(first, 5, multimodal=multimodal),
+        student_request(first, 5, multimodal=multimodal, by_id=by_id),
         event('transcript', {'id': 't3', 'text': '先于学生回复收到的下一段'}, 6),
         event('state', {'processed_sources': ['t2', 't1']}, 7),
         event('reply', {'kind': 'answer', 'text': '真实学生回复'}, 8),
@@ -210,15 +239,16 @@ def test_actual_batches_use_submitted_text_and_request_order(tmp_path, monkeypat
     asyncio.run(run())
 
 
-def test_automatic_and_manual_retry_collapse_at_first_request(tmp_path, monkeypatch):
+@pytest.mark.parametrize('by_id', [False, True])
+def test_automatic_and_manual_retry_collapse_at_first_request(tmp_path, monkeypatch, by_id):
     monkeypatch.setattr(config, 'ROOT', tmp_path)
     segments = [{'id': 't1', 'text': '实际讲授'}]
-    repair = student_request(segments, 3, attempt=2)
+    repair = student_request(segments, 3, attempt=2, by_id=by_id)
     repair['data']['body']['messages'].append({'role': 'user', 'content': '请修复结构，此句不是老师讲授'})
     write_events(tmp_path, [event('transcript', {'id': 't1', 'text': '原始讲授'}, 1),
-        student_request(segments, 2), event('student_validation_error', {'attempt': 1}, 3), repair,
+        student_request(segments, 2, by_id=by_id), event('student_validation_error', {'attempt': 1}, 3), repair,
         event('error', {'code': 'model_failure', 'sources': ['t1']}, 4),
-        student_request(segments, 5), event('state', {'processed_sources': ['t1']}, 6),
+        student_request(segments, 5, by_id=by_id), event('state', {'processed_sources': ['t1']}, 6),
         event('reply', {'kind': 'ack', 'text': '收到'}, 7)])
     async def run():
         rows = await all_dialogue(HistoryService()); assert len(rows) == 2
@@ -317,7 +347,28 @@ def test_cache_version_upgrade_rebuilds_without_touching_log_or_report(tmp_path,
     async def run():
         service = HistoryService(); assert (await service.detail(SID))['status'] == 'indexing'
         await service.jobs[SID]
-        assert module.VERSION == 3 and not old.exists()
+        assert module.VERSION == 5 and not old.exists()
         assert (await service.dialogue(SID))['items'][0]['text'] == '实际提交'
         assert path.read_bytes() == raw and report.read_text(encoding='utf-8') == '报告原样保留'
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(('status', 'reviewed', 'expected'), [
+    ('reviewed', '审核正文', '审核正文'), ('reviewed', ' ', '识别原文'),
+    ('fallback', '不可采用的结果', '识别原文'), ('disabled', '不可采用的结果', '识别原文'),
+])
+def test_history_unsubmitted_speech_uses_backend_selected_text(tmp_path, monkeypatch, status, reviewed, expected):
+    monkeypatch.setattr(config, 'ROOT', tmp_path)
+    path = write_events(tmp_path, [
+        event('transcript', {'id': 't1', 'mode': 'microphone', 'text': '识别原文'}),
+        event('review_completed', {'segments': [{'id': 't1', 'text': reviewed, 'review_status': status}]}),
+    ])
+    original = path.read_bytes()
+    async def run():
+        service = HistoryService()
+        await service.detail(SID)
+        await service.jobs[SID]
+        result = await service.dialogue(SID)
+        assert result['items'][0]['text'] == expected
+        assert path.read_bytes() == original
     asyncio.run(run())

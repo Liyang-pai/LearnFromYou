@@ -4,7 +4,9 @@ import time
 import httpx
 from pydantic import ValidationError
 from .runtime import RUNTIME, fingerprint
+from .schemas import Candidate
 from .settings import model_settings
+from .student_prompt import STUDENT_PHASES, compact_json, remove_schema_titles
 
 REPORT_REQUEST_TIMEOUT = 60
 # Independent of the concise report budget. Thinking and JSON share output
@@ -50,13 +52,18 @@ class ModelClient:
             raise ModelError("未找到 Deepseek_API 或 DEEPSEEK_API_KEY，请检查项目 .env")
         if images and phase not in ('student', 'student_resume'):
             raise ValueError('图片仅用于本次课堂学生请求')
-        content = json.dumps(payload, ensure_ascii=False)
+        student_phase = phase in STUDENT_PHASES
+        schema = output_type.model_json_schema()
+        if student_phase:
+            remove_schema_titles(schema)
+        content = compact_json(payload) if student_phase else json.dumps(payload, ensure_ascii=False)
+        schema_json = compact_json(schema) if student_phase else json.dumps(schema, ensure_ascii=False)
         if images:
             urls = await asyncio.to_thread(lambda: [image.data_url() for image in images])
             content = [{'type': 'text', 'text': content}, *[
                 {'type': 'image_url', 'image_url': {'url': url, 'detail': 'original'}} for url in urls]]
         messages = [
-            {"role": "system", "content": system + "\nJSON schema:\n" + json.dumps(output_type.model_json_schema(), ensure_ascii=False)},
+            {"role": "system", "content": system + "\nJSON schema:\n" + schema_json},
             # 只有课堂调用使用实际师生历史；生成画像、转写审核与报告不混用。
             *([dict(turn) for turn in history] if phase in ('student', 'student_resume') else []),
             {"role": "user", "content": content},
@@ -64,8 +71,8 @@ class ModelClient:
         student_tokens = STUDENT_OUTPUT_TOKENS
         remaining_tokens = STUDENT_TOTAL_OUTPUT_TOKENS
         for attempt in range(2):
-            max_tokens = min(student_tokens, remaining_tokens) if phase in ('student', 'student_resume', 'knowledge_review') else 3500
-            if phase in ('student', 'student_resume', 'knowledge_review'):
+            max_tokens = min(student_tokens, remaining_tokens) if student_phase else 3500
+            if student_phase:
                 remaining_tokens -= max_tokens
             body = {"model": self.image_model if images else self.model, "messages": messages, "response_format": {"type": "json_object"},
                     "temperature": 0.25, "max_tokens": max_tokens}
@@ -99,6 +106,7 @@ class ModelClient:
                 "finish_reason": finish_reason, "seconds": round(time.monotonic() - started, 3),
                 "usage": envelope.get("usage", {})})
             if phase in ('student', 'student_resume'):
+                draft = None
                 try:
                     draft = json.loads(raw)
                     release = draft.get('candidate', {}).get('question_release_request')
@@ -106,7 +114,7 @@ class ModelClient:
                         await self.emit('question_release', {**release, 'status': 'requested', 'attempt': attempt + 1})
                 except (ValueError, TypeError, AttributeError):
                     pass
-            if finish_reason == 'length' and (report_phase or phase in ('student', 'student_resume', 'knowledge_review')):
+            if finish_reason == 'length' and (report_phase or student_phase):
                 await self.emit('report_validation_error' if report_phase else 'student_validation_error',
                     {'attempt': attempt + 1, 'kind': 'truncated',
                      'errors': [{'field': 'response', 'error': '输出达到长度限制，不能作为完整结果提交'}]})
@@ -123,19 +131,44 @@ class ModelClient:
                     '候选回复和note保持简短，不展开推理过程。'}]
                 continue
             try:
-                result = output_type.model_validate_json(raw)
+                validation_raw = raw
+                if phase in ('student', 'student_resume'):
+                    ignored_fields = []
+                    if isinstance(draft, dict):
+                        for group, field in (('question_updates', 'attempts'),
+                                             ('response_request_updates', 'input_revision')):
+                            updates = draft.get(group)
+                            if not isinstance(updates, list):
+                                continue
+                            for index, update in enumerate(updates):
+                                if isinstance(update, dict) and field in update:
+                                    ignored_fields.append({'field': f'{group}[{index}].{field}',
+                                        'value': update.pop(field),
+                                        'reason': '该字段由后端维护，模型回显不参与状态更新'})
+                    if ignored_fields:
+                        validation_raw = compact_json(draft)
+                        await self.emit('student_recovery', {'code': 'readonly_fields_ignored',
+                            'phase': phase, 'attempt': attempt + 1,
+                            'message': '已忽略模型回显的只读字段，继续校验本轮结果',
+                            'ignored_fields': ignored_fields})
+                result = output_type.model_validate_json(validation_raw)
                 # JSON 与课堂关联校验共用两次请求预算，不在外层再叠加重试。
                 return result_validator(result, attempt == 1) if result_validator else result
             except (ValidationError, ValueError, TypeError) as exc:
-                errors = ([{'field': '.'.join(map(str, e['loc'])), 'error': e['msg']} for e in exc.errors()]
-                          if isinstance(exc, ValidationError) else [{'field': 'result', 'error': str(exc)}])
+                misplaced_candidate_fields = []
                 if isinstance(exc, ValidationError):
                     details = exc.errors()
+                    errors = [{'field': '.'.join(map(str, e['loc'])), 'error': e['msg']} for e in details]
                     kind = ('json' if any(e['type'] == 'json_invalid' for e in details)
                             else 'content' if any(not e['loc'] for e in details) else 'schema')
+                    if phase in ('student', 'student_resume'):
+                        misplaced_candidate_fields = [
+                            e['loc'][0] for e in details if e['type'] == 'extra_forbidden'
+                            and len(e['loc']) == 1 and e['loc'][0] in Candidate.model_fields]
                 else:
                     kind = 'content'
-                if phase in ('student', 'student_resume', 'knowledge_review'):
+                    errors = [{'field': 'result', 'error': str(exc)}]
+                if student_phase:
                     await self.emit('student_validation_error', {'attempt': attempt + 1, 'kind': kind, 'errors': errors})
                     if getattr(exc, 'question_id', None) is not None and '例外申请' in str(exc):
                         await self.emit('question_release', {'status': 'rejected', 'question_id': exc.question_id,
@@ -150,7 +183,15 @@ class ModelClient:
                         raise ModelError('模型两次未返回有效画像结构，原有内容已保留，请重试。') from None
                     raise ModelError("模型两次未返回有效结构，未提交学生状态；可重试") from None
                 correction = "刚才输出未通过结构或关联校验。修正指出的错误，保留其他有效内容，返回完整 JSON 对象。"
-                correction += '\n具体错误：' + json.dumps(errors, ensure_ascii=False)[:2000]
+                if misplaced_candidate_fields:
+                    fields = '、'.join(misplaced_candidate_fields)
+                    correction += f'将顶层发言字段 {fields} 移入 candidate，其余合法的更新字段仍放在顶层。'
+                if student_phase and any(word in str(exc) for word in ('revision', '前提', '依赖')):
+                    correction += ('知识 revision 使用上下文当前修订号，由程序递增。'
+                                   '同时核查整轮 dependencies：冲突、失效、理解障碍或待复核前提仍不可用。'
+                                   '没有新增的独立解释时保留依赖并将结论标为 unclear，重复断言结论不能解除依赖。')
+                errors_json = compact_json(errors) if student_phase else json.dumps(errors, ensure_ascii=False)
+                correction += '\n具体错误：' + errors_json[:2000]
                 messages += [{"role": "assistant", "content": str(raw)},
                              {"role": "user", "content": correction}]
 

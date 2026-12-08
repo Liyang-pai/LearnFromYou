@@ -10,17 +10,31 @@ import threading
 
 from . import config
 from .dialogue import HistoryDialogue, StudentView, student_segments
+from .review import selected_text
 
-VERSION = 3
+VERSION = 5
 PAGE_SIZE = 50
+CLASSROOM_LOG = re.compile(
+    r'(?:[0-9]{4}-[0-9]{2}-[0-9]{2}_(?:[0-9]{6}|[0-9]{2}-[0-9]{2}-[0-9]{2})_)?([0-9a-f]{12})\.jsonl'
+)
 
 
-def classroom_path(session_id):
+def classroom_path(session_id, *, logs=None):
     if not re.fullmatch(r'[0-9a-f]{12}', session_id):
         raise ValueError('课堂编号无效')
-    path = config.data_root() / 'logs' / f'{session_id}.jsonl'
+    logs = config.data_root() / 'logs' if logs is None else logs
+    legacy = logs / f'{session_id}.jsonl'
+    if legacy.exists() or legacy.is_symlink():
+        return checked_log(legacy)
+    for path in sorted(logs.glob(f'*_{session_id}.jsonl')):
+        if CLASSROOM_LOG.fullmatch(path.name):
+            return checked_log(path)
+    raise FileNotFoundError('未找到这次课堂记录')
+
+
+def checked_log(path):
     # Never follow a log symlink outside the classroom directory.
-    if path.resolve().parent != (config.data_root() / 'logs').resolve():
+    if path.resolve().parent != path.parent.resolve():
         raise ValueError('课堂记录路径无效')
     if not path.is_file():
         raise FileNotFoundError('未找到这次课堂记录')
@@ -44,17 +58,17 @@ class HistoryService:
         self.summaries = OrderedDict()
         self.cache_lock = threading.RLock()
 
-    def location(self, session_id):
-        path = classroom_path(session_id)
+    def location(self, session_id, path=None):
+        path = classroom_path(session_id) if path is None else checked_log(path)
         stamp = source_stamp(path)
         return path, stamp, config.data_root() / 'logs' / '.history' / session_id / stamp
 
-    def cached(self, session_id):
+    def cached(self, session_id, path=None):
         with self.cache_lock:
-            return self._cached(session_id)
+            return self._cached(session_id, path)
 
-    def _cached(self, session_id):
-        path, stamp, directory = self.location(session_id)
+    def _cached(self, session_id, path):
+        path, stamp, directory = self.location(session_id, path)
         key = (str(path), stamp)
         meta = self.summaries.get(key)
         if meta is not None:
@@ -111,8 +125,8 @@ class HistoryService:
                     elif kind == 'review_completed':
                         for segment in data.get('segments', []):
                             row = dialogue.sources.get(segment['id'])
-                            if row is not None and isinstance(segment.get('text'), str):
-                                row['text'] = segment['text']
+                            if row is not None:
+                                row['text'] = selected_text(segment, row['raw_text'])
                                 row['review_status'] = segment.get('review_status')
                     elif kind == 'state':
                         dialogue.processed(data)
@@ -133,8 +147,6 @@ class HistoryService:
             warnings.append(f'{damaged} 条记录无法完整读取，以下仅展示可读取内容。')
         if not finished:
             reason = '课堂未正常结束，暂不能生成报告。'
-        elif not dialogue.sources:
-            reason = '本次没有教师讲授内容，无法生成报告。'
         elif damaged:
             reason = '课堂记录不完整，暂不能生成报告。'
         else:
@@ -188,15 +200,23 @@ class HistoryService:
     async def listing(self, offset=0, limit=20):
         def collect():
             rows, missing = [], []
-            for path in (config.data_root() / 'logs').glob('*.jsonl'):
-                if not re.fullmatch(r'[0-9a-f]{12}', path.stem):
+            paths = {}
+            for path in sorted((config.data_root() / 'logs').glob('*.jsonl')):
+                match = CLASSROOM_LOG.fullmatch(path.name)
+                if not match:
                     continue
+                session_id = match[1]
+                if path.stem == session_id:
+                    paths[session_id] = path
+                else:
+                    paths.setdefault(session_id, path)
+            for session_id, path in paths.items():
                 try:
-                    meta, _ = self.cached(path.stem)
+                    meta, _ = self.cached(session_id, path)
                 except (OSError, ValueError):
                     continue
                 if meta is None:
-                    missing.append(path.stem)
+                    missing.append(session_id)
                 else:
                     rows.append({key: meta[key] for key in ('session_id', 'topic', 'grade', 'subject', 'started_at')})
             rows.sort(key=lambda row: (row['started_at'] or '', row['session_id']), reverse=True)
